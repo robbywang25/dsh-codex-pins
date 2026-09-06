@@ -53,6 +53,18 @@ dsh plugin --profile web remove dsh-codex-pins
 
 dsh-market 以及跟 [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 的商店，会在目录收录后出现这条。安装标识是 `github:robbyisrobby/dsh-codex-pins`。
 
+## 开发
+
+`pin-store.mjs` 是置顶规范化、增删、清理、标题匹配和相对时间算法的唯一源文件。`client.entry.mjs` 导入这些函数，esbuild 生成 DSH ModuleLoader 实际加载的 `client.js`；React 仍由 DSH 在运行时提供。
+
+```sh
+npm ci
+npm run build
+npm run check
+```
+
+源文件和生成的 `client.js` 一起提交。CI 与打包会拒绝过期产物；测试还会在隔离的 ModuleLoader 中加载实际浏览器产物，用合成会话比较它和源函数的结果，不访问 localStorage 或正在运行的 DSH 配置。分发包包含构建产物，使用者无需重新构建。
+
 ## License
 
 MIT

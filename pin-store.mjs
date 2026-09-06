@@ -45,7 +45,7 @@ export function decodeStoredPins(raw) {
  */
 export function setPinned(pinned, sessionId, next) {
   const current = normalizePins(pinned)
-  if (!SESSION_ID_RE.test(sessionId)) return { pinned: current, limited: false }
+  if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return { pinned: current, limited: false }
   const has = current.includes(sessionId)
   if (next) {
     if (has) return { pinned: [sessionId, ...current.filter((id) => id !== sessionId)], limited: false }
@@ -76,7 +76,7 @@ export function titlesToIds(list) {
   const map = new Map()
   for (const id of list.ids) {
     const row = list.byId[id]
-    const title = (row?.displayTitle || row?.title || '').trim()
+    const title = String(row?.displayTitle || row?.title || '').trim()
     if (title === '') continue
     const bucket = map.get(title)
     if (bucket) bucket.push(id)
@@ -106,9 +106,9 @@ export function sessionIdForTitle(title, byTitle, currentId) {
  * @param {'zh' | 'en'} lang
  * @param {number} [now]
  */
-export function formatPinTime(updatedAt, lang, now = Date.now()) {
+export function formatPinTime(updatedAt, lang, now) {
   if (typeof updatedAt !== 'number' || !(updatedAt > 0)) return ''
-  const diff = Math.max(0, now - updatedAt)
+  const diff = Math.max(0, (now ?? Date.now()) - updatedAt)
   const MIN = 60_000
   const HOUR = 3_600_000
   const DAY = 86_400_000

@@ -25,7 +25,9 @@
     "cordis.patch.yml",
     "README.md",
     "README.zh.md",
-    "LICENSE"
+    "LICENSE",
+    "client.entry.mjs",
+    "scripts/build-client.mjs"
   ],
   "repository": {
     "type": "git",
@@ -36,7 +38,11 @@
     "url": "https://github.com/robbyisrobby/dsh-codex-pins/issues"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "build": "node scripts/build-client.mjs",
+    "build:check": "node scripts/build-client.mjs --check",
+    "test": "node --test test/*.test.mjs",
+    "check": "npm run build:check && npm test",
+    "prepack": "npm run check"
   },
   "engines": {
     "node": ">=20"
@@ -49,5 +55,8 @@
       "platform": "web",
       "immediately": true
     }
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

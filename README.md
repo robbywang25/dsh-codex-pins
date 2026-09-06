@@ -53,6 +53,18 @@ dsh plugin --profile web remove dsh-codex-pins
 
 dsh-market and other storefronts that follow [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) pick this repository up after it is listed there. The install spec is `github:robbyisrobby/dsh-codex-pins`.
 
+## Development
+
+`pin-store.mjs` is the single source for pin normalization, updates, pruning, title matching, and relative times. `client.entry.mjs` imports those helpers; esbuild produces the checked-in `client.js` consumed by DSH's ModuleLoader. React stays supplied by DSH at runtime.
+
+```sh
+npm ci
+npm run build
+npm run check
+```
+
+Commit the source and generated `client.js` together. CI and packaging reject a stale bundle. Tests also load the actual browser artifact with an isolated ModuleLoader and compare its pure helpers against the source using synthetic sessions. They do not access localStorage or a running DSH profile. The shipped package includes the generated browser file; users do not need to build it.
+
 ## License
 
 MIT
