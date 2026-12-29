@@ -4,7 +4,7 @@ import * as pinStore from './pin-store.mjs'
 const {
   STORAGE_KEY, LEGACY_STORAGE_KEY,
   normalizePins, decodeStoredPins, setPinned, prunePins,
-  titlesToIds, sessionIdForTitle, formatPinTime,
+  titlesToIds, sessionRowDecision, readySessions, currentSession, SESSION_ID_RE, formatPinTime,
 } = pinStore
 window.__ModuleLoader__.load({
   id: 'dsh-codex-pins',
@@ -17,7 +17,6 @@ window.__ModuleLoader__.load({
 
     var SECTION_ATTR = 'data-dsh-codex-pins'
     var SPLIT_ATTR = 'data-dsh-codex-pins-split'
-    var TREE_ATTR = 'data-dsh-codex-pins-tree'
     var HIDDEN_ATTR = 'data-dsh-codex-pins-hidden'
     var ROW_BTN_CLASS = 'dsh-codex-pins-row-btn'
     var PLUGIN_ID = 'dsh-codex-pins'
@@ -25,92 +24,141 @@ window.__ModuleLoader__.load({
     var PIN_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"/></svg>'
 
     var COPY = {
-      zh: { heading: '置顶', recent: '最近', pin: '置顶会话', unpin: '取消置顶', empty: '没有已置顶的会话', limit: '置顶已满（最多 50 个）' },
-      en: { heading: 'Pinned', recent: 'Recents', pin: 'Pin session', unpin: 'Unpin session', empty: 'No pinned sessions', limit: 'Pin limit reached (50)' },
+      zh: {
+        saveFailed: '本机置顶名单暂时无法读写，本次更改未保存。',
+        openFailed: '暂时无法打开，请稍后重试。',
+        changed: '置顶名单已变化，请重新选择。',
+        unavailable: '已满 50 条，其中 {count} 条当前不可见。要替换最早的一条不可见置顶吗？',
+        replace: '替换并置顶', cancel: '取消',
+        heading: '置顶', recent: '最近', pin: '置顶会话', unpin: '取消置顶', empty: '没有已置顶的会话', limit: '置顶已满（最多 50 个）' },
+      en: {
+        saveFailed: 'Could not read or save pins on this device. No changes saved.',
+        openFailed: 'Could not open this session. Try again later.',
+        changed: 'Pins have changed. Please choose again.',
+        unavailable: 'All 50 slots are full. {count} hidden here. Replace the oldest hidden pin?',
+        replace: 'Replace and pin', cancel: 'Cancel',
+        heading: 'Pinned', recent: 'Recents', pin: 'Pin session', unpin: 'Unpin session', empty: 'No pinned sessions', limit: 'Pin limit reached (50)' },
     }
 
-    function safeStorage() {
-      return {
-        getItem: function (key) {
-          try { return window.localStorage.getItem(key) } catch { return null }
-        },
-        setItem: function (key, value) {
-          try { window.localStorage.setItem(key, value) } catch { /* quota / private mode */ }
-        },
+    function readPins(migrate) {
+      const storage = window.localStorage
+      const raw = storage.getItem(STORAGE_KEY)
+      if (raw === null) {
+        if (!migrate) return []
+        const legacy = storage.getItem(LEGACY_STORAGE_KEY)
+        const migrated = legacy ? decodeStoredPins(JSON.parse(legacy)) : []
+        if (migrated.length) writePins(migrated)
+        return migrated
       }
+      const value = JSON.parse(raw)
+      if (!Array.isArray(value) && (!Array.isArray(value?.pinned) || (value.v != null && value.v !== 1))) {
+        throw new Error('Unknown pin document')
+      }
+      const ids = Array.isArray(value) ? value : value.pinned
+      const normalized = normalizePins(ids)
+      if (ids.length !== normalized.length) throw new Error('Incomplete pin document')
+      return normalized
     }
 
-    function readPins(storage) {
-      try {
-        var ours = storage.getItem(STORAGE_KEY)
-        if (ours) return decodeStoredPins(JSON.parse(ours))
-      } catch { /* fall through */ }
-      try {
-        var legacy = storage.getItem(LEGACY_STORAGE_KEY)
-        if (legacy) {
-          var migrated = decodeStoredPins(JSON.parse(legacy))
-          if (migrated.length > 0) storage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, pinned: migrated }))
-          return migrated
+    function writePins(pinned) {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, pinned }))
+    }
+
+    // Catalog snapshots drive visibility, not persistence. A window with an
+    // older catalog must not erase another window's additions or removals.
+    function createStore(ctx) {
+      let pinned = []
+      let message = ''
+      let replacement
+      let disposed = false
+      const listeners = new Set()
+      function publish(next, notice = '', offer) {
+        pinned = next
+        message = notice
+        replacement = offer
+        for (const listener of listeners) listener()
+      }
+      function reload(migrate = false) {
+        try { publish(readPins(migrate)) }
+        catch { publish([], 'saveFailed') }
+      }
+      function onStorage(event) {
+        if (event.key === null || event.key === STORAGE_KEY) reload()
+      }
+      function set(id, next, approved) {
+        const list = sessionList(ctx)
+        if (disposed) return
+        if (!readySessions(list) || !list.ids.includes(id) || list.byId[id].blank ||
+            typeof id !== 'string' || !SESSION_ID_RE.test(id)) {
+          if (approved) publish(pinned, 'changed')
+          return
         }
-      } catch { /* ignore */ }
-      return []
-    }
-
-    function writePins(storage, pinned) {
-      storage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, pinned: normalizePins(pinned) }))
-    }
-
-    function createStore(storage, events) {
-      var pinned = readPins(storage)
-      var listeners = new Set()
-      var notify = function () {
-        listeners.forEach(function (fn) { fn() })
-      }
-      var onStorage = function (event) {
-        if (event.key !== null && event.key !== STORAGE_KEY) return
+        let latest
         try {
-          pinned = decodeStoredPins(JSON.parse(storage.getItem(STORAGE_KEY) || '[]'))
+          latest = readPins(false)
+          if (approved) {
+            const { previous, oldest } = approved
+            if (previous.join() !== latest.join() || list.ids.includes(oldest)) {
+              publish(latest, 'changed')
+              return
+            }
+            latest = latest.filter(item => item !== oldest)
+          }
+          if (latest.includes(id) === next) return publish(latest)
+          const result = setPinned(latest, id, next)
+          if (result.limited) {
+            const missing = latest.filter(item => !list.ids.includes(item))
+            const oldest = missing.at(-1)
+            publish(latest, oldest ? 'unavailable' : 'limit', oldest
+              ? { id, oldest, previous: latest, count: missing.length }
+              : undefined)
+            return
+          }
+          writePins(result.pinned)
+          publish(result.pinned)
         } catch {
-          pinned = []
+          // A failed replacement must preserve the *original* list.
+          publish(approved?.previous || latest || pinned, 'saveFailed')
         }
-        notify()
       }
-      events.addEventListener('storage', onStorage)
+      reload(true)
+      window.addEventListener('storage', onStorage)
       return {
-        get: function () { return pinned.slice() },
-        isPinned: function (id) { return pinned.indexOf(id) !== -1 },
-        set: function (sessionId, next) {
-          var result = setPinned(pinned, sessionId, next)
-          pinned = result.pinned
-          writePins(storage, pinned)
-          notify()
-          return result
+        get: () => pinned.slice(),
+        isPinned: id => pinned.includes(id),
+        status() {
+          if (replacement) {
+            const list = sessionList(ctx)
+            if (!readySessions(list) || !list.ids.includes(replacement.id) ||
+                list.byId[replacement.id].blank || list.ids.includes(replacement.oldest)) {
+              replacement = undefined
+              message = 'changed'
+            }
+          }
+          return { message, replacement }
         },
-        prune: function (liveIds) {
-          var next = prunePins(pinned, liveIds)
-          if (next.length === pinned.length && next.every(function (id, i) { return id === pinned[i] })) return
-          pinned = next
-          writePins(storage, pinned)
-          notify()
-        },
-        subscribe: function (fn) {
-          listeners.add(fn)
-          return function () { listeners.delete(fn) }
-        },
-        dispose: function () {
-          events.removeEventListener('storage', onStorage)
+        replace: offer => { if (offer && offer === replacement) set(offer.id, true, offer) },
+        dismiss: () => publish(pinned),
+        report: notice => publish(pinned, notice),
+        set,
+        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+        dispose() {
+          disposed = true
+          window.removeEventListener('storage', onStorage)
           listeners.clear()
-        },
+        }
       }
     }
 
     var STYLE_TEXT = [
-      '[' + SPLIT_ATTR + ']{flex:1;min-height:0;display:flex;flex-direction:column;}',
-      '[' + SPLIT_ATTR + '] [' + TREE_ATTR + ']{flex:none!important;overflow:visible!important;min-height:0!important;height:auto!important;}',
-      '.dsh-codex-pins-pane{min-height:0;display:flex;flex-direction:column;}',
-      '.dsh-codex-pins-pane[data-pane="pinned"]{flex:0 1 auto;max-height:46%;}',
-      '.dsh-codex-pins-pane[data-pane="recent"]{flex:1 1 0;}',
-      '.dsh-codex-pins-pane-body{flex:1;min-height:0;overflow:auto;}',
+      '[' + SPLIT_ATTR + ']{flex:0 1 auto;min-height:0;max-height:46%;display:flex;flex-direction:column;}',
+      '[' + HIDDEN_ATTR + '="1"],[' + SPLIT_ATTR + '] [hidden]{display:none!important;}',
+      '.dsh-codex-pins-notice{font-size:12px;line-height:1.5;padding:3px 8px;overflow:auto;}',
+      '.dsh-codex-pins-notice span{display:block;}',
+      '.dsh-codex-pins-notice button{color:inherit;background:transparent;border:1px solid currentColor;border-radius:5px;padding:2px 6px;margin:4px 6px 0 0;cursor:pointer;}',
+      '.dsh-codex-pins-open{all:unset;flex:1;display:flex;gap:8px;align-items:center;min-width:0;height:100%;cursor:pointer;}',
+      '.dsh-codex-pins-open:focus-visible,.dsh-codex-pins-toggle:focus-visible{outline:2px solid #3884ff;outline-offset:1px;border-radius:4px;}',
+      '.dsh-codex-pins-pane-body{flex:1 1 auto;min-height:0;overflow:auto;}',
       '.dsh-codex-pins-divider{flex:none;height:1px;margin:4px 8px 2px;background:var(--dsw-alias-divider,rgba(140,149,159,.18));}',
       '[' + SECTION_ATTR + ']{flex:none;user-select:none;}',
       '.dsh-codex-pins-heading{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;color:var(--dsw-alias-label-secondary,#8b949e);font-size:12px;font-weight:600;letter-spacing:.02em;flex:none;}',
@@ -159,326 +207,302 @@ window.__ModuleLoader__.load({
       return ctx.sessions.list.getSnapshot()
     }
 
-    function findSessionTree(doc) {
-      var trees = doc.querySelectorAll('[role="tree"]')
-      for (var i = 0; i < trees.length; i++) {
-        if (trees[i].closest('[' + SECTION_ATTR + ']')) continue
-        if (trees[i].querySelector('[role="treeitem"][aria-selected]')) return trees[i]
-      }
-      for (var j = 0; j < trees.length; j++) {
-        if (!trees[j].closest('[' + SECTION_ATTR + ']')) return trees[j]
-      }
-      return null
-    }
-
-    function titleFromRow(row) {
-      var titled = row.querySelector(':scope > [class*="title"]')
-      if (titled) return (titled.textContent || '').trim()
-      var nodes = row.querySelectorAll(':scope > span')
-      for (var i = 0; i < nodes.length; i++) {
-        if (/slot|time|rowActions|visuallyHidden/i.test(nodes[i].className || '')) continue
-        var text = (nodes[i].textContent || '').trim()
-        if (text && nodes[i].children.length === 0 && text.length < 200) return text
-      }
-      return ''
-    }
-
-    function sessionRows(doc) {
-      return doc.querySelectorAll('[role="treeitem"][class*="sessionRow"]')
-    }
-
-    function placePinButton(row, btn) {
-      var actions = row.querySelector(':scope > [class*="rowActions"]')
-      if (actions) {
-        if (btn.parentNode !== actions || actions.firstChild !== btn) actions.insertBefore(btn, actions.firstChild)
-        return
-      }
-      if (btn.parentNode !== row) row.appendChild(btn)
-    }
-
-    function isOurSection(node) {
-      return node && node.closest && node.closest('[' + SECTION_ATTR + ']')
-    }
-
-    function setHidden(el, hide) {
-      if (hide) {
-        el.setAttribute(HIDDEN_ATTR, '1')
-        el.style.display = 'none'
-        return
-      }
-      if (el.getAttribute(HIDDEN_ATTR) === '1') {
-        el.removeAttribute(HIDDEN_ATTR)
-        el.style.display = ''
+    function sessionTree(doc) {
+      // Avoid searching, file trees and plugin-owned outlines. Both supported
+      // hosts put the regular tree in the sidebar's list seat.
+      for (const tree of doc.querySelectorAll('[role="tree"]')) {
+        if (tree.matches('[class*="searchTree"]') || tree.closest('[' + SECTION_ATTR + ']')) continue
+        const seat = tree.closest('[data-sidebar-list-area], [class*="listArea"]')
+        if (!seat || !tree.closest('[class*="treeBody"]')) continue
+        if (tree.querySelector('[role="treeitem"][class*="sessionRow"], [data-row-key^="workspace:"]') ||
+            tree.matches('[class*="list"]')) return { tree, seat }
       }
     }
 
-    function headingEl(label) {
-      var heading = document.createElement('div')
-      heading.className = 'dsh-codex-pins-heading'
-      var text = document.createElement('span')
-      text.textContent = label
-      heading.appendChild(text)
-      return heading
+    function setHidden(node, hide) {
+      if (node.hasAttribute(HIDDEN_ATTR) === hide) return
+      if (hide) node.setAttribute(HIDDEN_ATTR, '1')
+      else node.removeAttribute(HIDDEN_ATTR)
     }
 
-    function ensureSplit(tree) {
-      var treeBody = tree.parentElement
-      if (!treeBody || !treeBody.parentElement) return null
-      var orphan = document.querySelector('[' + SPLIT_ATTR + ']')
-      if (orphan && !orphan.contains(treeBody)) {
-        var recentBody = orphan.querySelector('[data-pane="recent"] .dsh-codex-pins-pane-body')
-        var stale = orphan.querySelector('[' + TREE_ATTR + ']')
-        if (stale && stale !== treeBody) stale.remove()
-        if (recentBody) {
-          treeBody.setAttribute(TREE_ATTR, '')
-          recentBody.appendChild(treeBody)
-        } else {
-          unwrapSplit(document)
-        }
-      }
-      var existing = treeBody.closest('[' + SPLIT_ATTR + ']')
-      if (existing) {
-        var pinHeadingRoot = existing.querySelector('[data-pane="pinned"] .dsh-codex-pins-heading')
-        if (pinHeadingRoot) {
-          var icons = pinHeadingRoot.querySelectorAll('svg')
-          for (var i = 0; i < icons.length; i++) icons[i].remove()
-        }
-        return {
-          split: existing,
-          pinList: existing.querySelector('.dsh-codex-pins-list'),
-          pinEmpty: existing.querySelector('.dsh-codex-pins-empty'),
-          pinHeading: existing.querySelector('[data-pane="pinned"] .dsh-codex-pins-heading span'),
-          recentHeading: existing.querySelector('[data-pane="recent"] .dsh-codex-pins-heading span'),
-          treeBody: existing.querySelector('[' + TREE_ATTR + ']') || treeBody,
-        }
-      }
-      var root = treeBody.parentElement
-      var split = document.createElement('div')
-      split.setAttribute(SPLIT_ATTR, '')
-
-      var pinPane = document.createElement('div')
-      pinPane.className = 'dsh-codex-pins-pane'
-      pinPane.setAttribute('data-pane', 'pinned')
-      var pinHead = headingEl('')
-      var pinBody = document.createElement('div')
-      pinBody.className = 'dsh-codex-pins-pane-body'
-      var pinSection = document.createElement('div')
-      pinSection.setAttribute(SECTION_ATTR, '')
-      var pinList = document.createElement('div')
-      pinList.className = 'dsh-codex-pins-list'
-      pinList.setAttribute('role', 'list')
-      var pinEmpty = document.createElement('div')
-      pinEmpty.className = 'dsh-codex-pins-empty'
-      pinSection.appendChild(pinList)
-      pinSection.appendChild(pinEmpty)
-      pinBody.appendChild(pinSection)
-      pinPane.appendChild(pinHead)
-      pinPane.appendChild(pinBody)
-
-      var divider = document.createElement('div')
-      divider.className = 'dsh-codex-pins-divider'
-      divider.setAttribute('aria-hidden', 'true')
-
-      var recentPane = document.createElement('div')
-      recentPane.className = 'dsh-codex-pins-pane'
-      recentPane.setAttribute('data-pane', 'recent')
-      var recentHead = headingEl('')
-      var recentBody = document.createElement('div')
-      recentBody.className = 'dsh-codex-pins-pane-body'
-      treeBody.setAttribute(TREE_ATTR, '')
-      recentBody.appendChild(treeBody)
-      recentPane.appendChild(recentHead)
-      recentPane.appendChild(recentBody)
-
-      split.appendChild(pinPane)
-      split.appendChild(divider)
-      split.appendChild(recentPane)
-      root.appendChild(split)
-
+    function identityIndex(list, pinned) {
+      if (!readySessions(list)) return null
       return {
-        split: split,
-        pinList: pinList,
-        pinEmpty: pinEmpty,
-        pinHeading: pinHead.querySelector('span'),
-        recentHeading: recentHead.querySelector('span'),
-        treeBody: treeBody,
+        live: new Set(list.ids.filter(id => SESSION_ID_RE.test(id) && !list.byId[id].blank)),
+        titles: titlesToIds(list),
+        current: currentSession(list),
+        pinned: new Set(pinned),
       }
     }
 
-    function unwrapSplit(doc) {
-      var split = doc.querySelector('[' + SPLIT_ATTR + ']')
-      if (!split) return
-      var treeBody = split.querySelector('[' + TREE_ATTR + ']')
-      if (treeBody && split.parentNode) {
-        treeBody.removeAttribute(TREE_ATTR)
-        split.parentNode.insertBefore(treeBody, split)
-      }
-      split.remove()
+    function identify(row, index) {
+      if (!index) return { id: undefined, hide: false }
+      const rowKey = row.getAttribute('data-row-key')
+      const title = rowKey === null ? row.querySelector(':scope > [class*="title"]')?.textContent.trim() : ''
+      return sessionRowDecision({ rowKey, title, selected: row.getAttribute('aria-selected') === 'true' }, index)
     }
 
-    function mountSidebar(ctx, store) {
-      var doc = document
-      var scheduled = false
-      var lang = detectLang(ctx)
+    async function openPinned(ctx, id, report, getWorkspace) {
+      const list = sessionList(ctx)
+      if (!readySessions(list) || !list.ids.includes(id)) return
+      try {
+        if (typeof ctx.sessions.open === 'function') return await ctx.sessions.open(id)
+        const workspace = getWorkspace()
+        if (typeof workspace?.openSession === 'function') return await workspace.openSession(id)
+      } catch { /* keep the list usable if the host is being disconnected */ }
+      report('openFailed')
+    }
 
-      var renderPinRows = function (listRoot, pinned, list) {
-        var seen = {}
-        var rows = listRoot.querySelectorAll('.dsh-codex-pins-row')
-        for (var r = 0; r < rows.length; r++) {
-          var existingId = rows[r].getAttribute('data-session-id')
-          if (pinned.indexOf(existingId) === -1) rows[r].remove()
-          else seen[existingId] = rows[r]
+    function setAttribute(node, key, value) {
+      if (node.getAttribute(key) !== value) node.setAttribute(key, value)
+    }
+
+    function setText(node, text) {
+      if (node.textContent !== text) node.textContent = text
+    }
+
+    function element(tag, name, parent) {
+      const child = document.createElement(tag)
+      child.className = 'dsh-codex-pins-' + name
+      if (tag === 'button') child.type = 'button'
+      parent?.appendChild(child)
+      return child
+    }
+
+    // Insert a sibling of the host scroller. React remains the owner of the
+    // native tree and its viewport, including search, navigation and remounts.
+    function mountPanel(seat, store) {
+      const split = document.createElement('div')
+      split.setAttribute(SPLIT_ATTR, '')
+      const pinHeading = element('div', 'heading', split)
+      const section = element('div', 'pane-body', split)
+      section.setAttribute(SECTION_ATTR, '')
+      const pinList = element('div', 'list', section)
+      pinList.setAttribute('role', 'list')
+      const pinEmpty = element('div', 'empty', section)
+      const notice = element('div', 'notice', split)
+      const message = element('span', 'message', notice)
+      message.setAttribute('role', 'status')
+      const confirm = element('button', 'replace', notice)
+      const cancel = element('button', 'cancel', notice)
+      let currentOffer
+      confirm.onclick = () => store.replace(currentOffer)
+      cancel.onclick = () => store.dismiss()
+      const divider = element('div', 'divider', split)
+      divider.setAttribute('aria-hidden', 'true')
+      const recentHeading = element('div', 'heading', split)
+      seat.before(split)
+      return {
+        split, seat, pinList,
+        update(lang, count) {
+          const { message: key, replacement } = store.status()
+          currentOffer = replacement
+          setText(pinHeading, t(lang, 'heading'))
+          setText(recentHeading, t(lang, 'recent'))
+          setText(pinEmpty, t(lang, 'empty'))
+          if (pinEmpty.hidden !== (count !== 0)) pinEmpty.hidden = count !== 0
+          if (pinList.hidden !== (count === 0)) pinList.hidden = count === 0
+          if (notice.hidden !== (!key)) notice.hidden = !key
+          setText(message, key ? t(lang, key).replace('{count}', String(replacement?.count)) : '')
+          if (confirm.hidden !== (!replacement)) confirm.hidden = !replacement
+          if (cancel.hidden !== (!replacement)) cancel.hidden = !replacement
+          setText(confirm, t(lang, 'replace'))
+          setText(cancel, t(lang, 'cancel'))
         }
-        var current = list.current
-        for (var i = 0; i < pinned.length; i++) {
-          var id = pinned[i]
-          var row = seen[id]
+      }
+    }
+
+    function mountSidebar(ctx, store, getWorkspace) {
+      let scheduled = false
+      let disposed = false
+      let layout
+      let lastTree
+      let lang = detectLang(ctx)
+
+      function renderPins(root, pins, list, current) {
+        const rows = new Map()
+        for (const row of [...root.children]) {
+          if (!pins.includes(row.dataset.sessionId)) row.remove()
+          else rows.set(row.dataset.sessionId, row)
+        }
+        pins.forEach((id, index) => {
+          let row = rows.get(id)
           if (!row) {
-            row = doc.createElement('button')
-            row.type = 'button'
-            row.className = 'dsh-codex-pins-row'
-            row.setAttribute('data-session-id', id)
+            row = element('div', 'row')
             row.setAttribute('role', 'listitem')
-            var pinBtn = doc.createElement('span')
-            pinBtn.className = 'dsh-codex-pins-toggle'
-            pinBtn.innerHTML = PIN_SVG
-            var titleEl = doc.createElement('span')
-            titleEl.className = 'dsh-codex-pins-title'
-            var timeEl = doc.createElement('span')
-            timeEl.className = 'dsh-codex-pins-time'
-            row.appendChild(pinBtn)
-            row.appendChild(titleEl)
-            row.appendChild(timeEl)
-            row.addEventListener('click', function (event) {
-              var target = event.currentTarget
-              var sid = target.getAttribute('data-session-id')
-              if (event.target.closest && event.target.closest('.dsh-codex-pins-toggle')) {
-                event.preventDefault()
-                event.stopPropagation()
-                store.set(sid, false)
-                return
-              }
-              if (sid && typeof ctx.sessions.open === 'function') ctx.sessions.open(sid)
-            })
-            listRoot.appendChild(row)
+            row.dataset.sessionId = id
+            const toggle = element('button', 'toggle', row)
+            toggle.innerHTML = PIN_SVG
+            toggle.onclick = () => store.set(id, false)
+            const open = element('button', 'open', row)
+            element('span', 'title', open)
+            const time = element('span', 'time', open)
+            time.setAttribute('aria-hidden', 'true')
+            open.onclick = () => {
+              if (!disposed && store.isPinned(id) && row.isConnected) openPinned(ctx, id, store.report, getWorkspace)
+            }
           }
-          var summary = list.byId[id]
-          var title = summary && (summary.displayTitle || summary.title) ? (summary.displayTitle || summary.title) : id
-          var titleNode = row.querySelector('.dsh-codex-pins-title')
-          if (titleNode && titleNode.textContent !== title) titleNode.textContent = title
-          var timeNode = row.querySelector('.dsh-codex-pins-time')
-          var timeText = summary ? formatPinTime(summary.updatedAt, lang) : ''
-          if (timeNode && timeNode.textContent !== timeText) timeNode.textContent = timeText
-          var toggle = row.querySelector('.dsh-codex-pins-toggle')
-          if (toggle) {
-            toggle.setAttribute('aria-label', t(lang, 'unpin'))
-            toggle.title = t(lang, 'unpin')
-          }
-          if (id === current) row.setAttribute('aria-current', 'true')
+          const summary = list.byId[id]
+          const title = String(summary.displayTitle || summary.title || id)
+          setText(row.querySelector('.dsh-codex-pins-title'), title)
+          setText(row.querySelector('.dsh-codex-pins-time'), formatPinTime(summary.updatedAt, lang))
+          const toggle = row.querySelector('.dsh-codex-pins-toggle')
+          setAttribute(toggle, 'aria-label', t(lang, 'unpin') + ' · ' + title)
+          setAttribute(toggle, 'title', t(lang, 'unpin'))
+          if (id === current) setAttribute(row, 'aria-current', 'true')
           else row.removeAttribute('aria-current')
-          if (listRoot.children[i] !== row) listRoot.insertBefore(row, listRoot.children[i] || null)
-        }
+          if (root.children[index] !== row) root.insertBefore(row, root.children[index] || null)
+        })
       }
 
-      var paintOfficialRows = function (list, pinned) {
-        var byTitle = titlesToIds(list)
-        var pinnedSet = {}
-        for (var p = 0; p < pinned.length; p++) pinnedSet[pinned[p]] = true
-        var rows = sessionRows(doc)
-        for (var i = 0; i < rows.length; i++) {
-          var row = rows[i]
-          if (!(row instanceof HTMLElement) || isOurSection(row)) continue
-          var title = titleFromRow(row)
-          var id = sessionIdForTitle(title, byTitle, list.current)
-          var btn = row.querySelector('button.' + ROW_BTN_CLASS)
+      function createPin(row) {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = ROW_BTN_CLASS
+        btn.innerHTML = PIN_SVG
+        btn.onclick = event => {
+          event.preventDefault()
+          event.stopPropagation()
+          // A reused row may be clicked before MutationObserver's next frame.
+          if (disposed || !btn.isConnected || !lastTree?.contains(row)) return
+          const fresh = identify(row, identityIndex(sessionList(ctx), store.get()))
+          if (fresh.id !== btn.dataset.sessionId) return schedule()
+          store.set(fresh.id, !store.isPinned(fresh.id))
+        }
+        return btn
+      }
+
+      function paintOfficialRows(tree, index) {
+        const selector = '[role="treeitem"][class*="sessionRow"]'
+        for (const row of tree.querySelectorAll(selector)) {
+          const { id, hide } = identify(row, index)
+          const existing = row.querySelector('button.' + ROW_BTN_CLASS)
+          setHidden(row, hide)
           if (!id) {
-            if (btn) btn.remove()
-            setHidden(row, false)
+            existing?.remove()
             continue
           }
-          if (!btn) {
-            btn = doc.createElement('button')
-            btn.type = 'button'
-            btn.className = ROW_BTN_CLASS
-            btn.innerHTML = PIN_SVG
-            btn.addEventListener('click', function (event) {
-              event.preventDefault()
-              event.stopPropagation()
-              var sid = event.currentTarget.getAttribute('data-session-id')
-              if (!sid) return
-              var result = store.set(sid, !store.isPinned(sid))
-              if (result.limited) event.currentTarget.title = t(detectLang(ctx), 'limit')
-            })
-          }
-          placePinButton(row, btn)
-          btn.setAttribute('data-session-id', id)
-          var isPinned = !!pinnedSet[id]
-          btn.classList.toggle('is-pinned', isPinned)
-          btn.setAttribute('aria-pressed', String(isPinned))
-          var label = t(lang, isPinned ? 'unpin' : 'pin')
-          btn.title = label
-          btn.setAttribute('aria-label', label)
-          setHidden(row, isPinned)
+          const btn = existing || createPin(row)
+          const actions = row.querySelector(':scope > [class*="rowActions"]')
+          if (actions) {
+            if (actions.firstChild !== btn) actions.prepend(btn)
+          } else if (btn.parentNode !== row) row.appendChild(btn)
+          if (btn.dataset.sessionId !== id) btn.dataset.sessionId = id
+          setAttribute(btn, 'aria-pressed', String(hide))
+          btn.classList.toggle('is-pinned', hide)
+          const label = t(lang, hide ? 'unpin' : 'pin')
+          setAttribute(btn, 'title', label)
+          setAttribute(btn, 'aria-label', label)
         }
-        var groups = doc.querySelectorAll('[' + TREE_ATTR + '] [class*="groupSection"], [' + TREE_ATTR + '] [class*="GroupSection"]')
-        for (var g = 0; g < groups.length; g++) {
-          var group = groups[g]
-          var sessions = group.querySelectorAll('[role="treeitem"][class*="sessionRow"]')
-          if (sessions.length === 0) {
-            setHidden(group, false)
-            continue
-          }
-          var visible = 0
-          for (var s = 0; s < sessions.length; s++) {
-            if (sessions[s].getAttribute(HIDDEN_ATTR) !== '1') visible += 1
-          }
-          setHidden(group, visible === 0)
+        for (const group of tree.querySelectorAll('[class*="groupSection"],[class*="GroupSection"]')) {
+          const rows = [...group.querySelectorAll(selector)]
+          const more = group.querySelector('[class*="sessionOverflow"],[data-row-key^="overflow:"],[aria-expanded]')
+          setHidden(group, !more && rows.length > 0 && rows.every(row => row.hasAttribute(HIDDEN_ATTR)))
         }
       }
 
-      var render = function () {
+      function restoreNative(node) {
+        setHidden(node, false)
+        for (const row of node.querySelectorAll('[' + HIDDEN_ATTR + ']')) setHidden(row, false)
+        for (const btn of node.querySelectorAll('button.' + ROW_BTN_CLASS)) btn.remove()
+      }
+
+      function cleanDetachedRows(records) {
+        for (const record of records) {
+          for (const node of record.removedNodes) {
+            if (node.nodeType === 1 && !lastTree?.contains(node)) restoreNative(node)
+          }
+        }
+      }
+
+      function detach() {
+        cleanDetachedRows(rowsObserver.takeRecords())
+        rowsObserver.disconnect()
+        if (lastTree) restoreNative(lastTree)
+        layout?.split.remove()
+        layout = undefined
+        lastTree = undefined
+      }
+
+      function render() {
         scheduled = false
-        lang = detectLang(ctx)
-        var list = sessionList(ctx)
-        if (list.phase === 'ready') store.prune(list.ids)
-        var pinned = store.get()
-        var tree = findSessionTree(doc)
-        if (!tree) return
-        var layout = ensureSplit(tree)
-        if (!layout || !layout.pinList) return
-        if (layout.pinHeading) layout.pinHeading.textContent = t(lang, 'heading')
-        if (layout.recentHeading) layout.recentHeading.textContent = t(lang, 'recent')
-        if (layout.pinEmpty) {
-          layout.pinEmpty.textContent = t(lang, 'empty')
-          layout.pinEmpty.hidden = pinned.length > 0
+        if (disposed) return
+        const found = sessionTree(document)
+        if (!found) {
+          detach()
+          observeSeat()
+          return
         }
-        layout.pinList.hidden = pinned.length === 0
-        renderPinRows(layout.pinList, pinned, list)
-        paintOfficialRows(list, pinned)
+        const { tree, seat } = found
+        if (tree !== lastTree || !layout?.split.isConnected || layout.split.nextElementSibling !== seat) {
+          detach()
+          layout = mountPanel(seat, store)
+          lastTree = tree
+          rowsObserver.observe(tree, {
+            childList: true, subtree: true, characterData: true, attributes: true,
+            attributeFilter: ['aria-selected', 'data-row-key', 'aria-expanded', 'role']
+          })
+          observeSeat()
+        }
+        lang = detectLang(ctx)
+        const list = sessionList(ctx)
+        const pins = store.get()
+        const index = identityIndex(list, pins)
+        const visible = index ? prunePins(pins, index.live) : []
+        layout.update(lang, visible.length)
+        renderPins(layout.pinList, visible, list, index?.current)
+        paintOfficialRows(tree, index)
       }
 
-      var schedule = function () {
-        if (scheduled) return
+      function schedule() {
+        if (disposed || scheduled) return
         scheduled = true
-        var run = function () { render() }
-        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
-        else setTimeout(run, 0)
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(render)
+        else setTimeout(render, 0)
       }
 
-      var observer = new MutationObserver(schedule)
-      observer.observe(doc.body, { childList: true, subtree: true, characterData: true })
-      var unsubStore = store.subscribe(schedule)
-      var unsubSessions = ctx.sessions.list.subscribe(schedule)
+      // Observe text only inside the session tree. Streaming or typing in the
+      // conversation must not trigger a sidebar render on every token.
+      const rowsObserver = new MutationObserver(records => {
+        cleanDetachedRows(records)
+        schedule()
+      })
+      const observer = new MutationObserver(records => {
+        if (lastTree) {
+          if (!lastTree.isConnected || !layout.seat.contains(lastTree) ||
+              layout.split.nextElementSibling !== layout.seat) schedule()
+          else observeSeat()
+          return
+        }
+        for (const change of records) {
+          for (const node of change.addedNodes) {
+            if (node.nodeType === 1 && (node.matches('[role="tree"]') || node.querySelector('[role="tree"]'))) {
+              schedule()
+              return
+            }
+          }
+        }
+      })
+      function observeSeat() {
+        observer.disconnect()
+        if (!lastTree) {
+          observer.observe(document.body, { childList: true, subtree: true })
+          return
+        }
+        for (let node = lastTree.parentElement; node; node = node.parentElement) {
+          observer.observe(node, { childList: true })
+        }
+      }
+      observeSeat()
+      const unsubStore = store.subscribe(schedule)
+      const unsubSessions = ctx.sessions.list.subscribe(schedule)
       schedule()
-      return function () {
+      return () => {
+        disposed = true
         unsubSessions()
         unsubStore()
         observer.disconnect()
-        var hidden = doc.querySelectorAll('[' + HIDDEN_ATTR + ']')
-        for (var h = 0; h < hidden.length; h++) setHidden(hidden[h], false)
-        unwrapSplit(doc)
-        var buttons = doc.querySelectorAll('button.' + ROW_BTN_CLASS)
-        for (var i = 0; i < buttons.length; i++) buttons[i].remove()
+        detach()
       }
     }
 
@@ -486,8 +510,8 @@ window.__ModuleLoader__.load({
       var React = require('react')
       var pin = props.pin
       var id = props.sessionId
-      if (!id) return null
       var isPinned = React.useSyncExternalStore(pin.subscribe, function () { return pin.isPinned(id) })
+      if (!id || typeof id !== 'string' || !SESSION_ID_RE.test(id)) return null
       var lang = props.lang ? props.lang() : 'en'
       var label = t(lang, isPinned ? 'unpin' : 'pin')
       return React.createElement('button', {
@@ -506,15 +530,27 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       var styleTag = injectStyles()
-      var store = createStore(safeStorage(), window)
+      var store = createStore(ctx)
       ctx.effect(function () {
         return function () {
           store.dispose()
           if (styleTag && styleTag.parentNode) styleTag.remove()
         }
       }, 'dsh-codex-pins: store')
+      // Modern hosts split navigation from the session catalog. Keep that
+      // dependency optional so the original sessions.open contract still loads.
+      let navigation
+      if (typeof ctx.sessions.open !== 'function') {
+        ctx.inject(['uiWorkspace'], scope => {
+          scope.effect(() => {
+            const workspace = scope.uiWorkspace || scope.get?.('uiWorkspace')
+            navigation = workspace
+            return () => { if (navigation === workspace) navigation = undefined }
+          }, 'dsh-codex-pins: workspace navigation')
+        })
+      }
       ctx.effect(function () {
-        return mountSidebar(ctx, store)
+        return mountSidebar(ctx, store, () => navigation || ctx.get?.('uiWorkspace'))
       }, 'dsh-codex-pins: sidebar')
 
       ctx.inject(['slots'], function (scoped) {

@@ -13,11 +13,14 @@
     MAX_PINS: () => MAX_PINS,
     SESSION_ID_RE: () => SESSION_ID_RE,
     STORAGE_KEY: () => STORAGE_KEY,
+    currentSession: () => currentSession,
     decodeStoredPins: () => decodeStoredPins,
     formatPinTime: () => formatPinTime,
     normalizePins: () => normalizePins,
     prunePins: () => prunePins,
+    readySessions: () => readySessions,
     sessionIdForTitle: () => sessionIdForTitle,
+    sessionRowDecision: () => sessionRowDecision,
     setPinned: () => setPinned,
     titlesToIds: () => titlesToIds
   });
@@ -111,6 +114,27 @@
     const n = Math.floor(diff / (365 * DAY));
     return lang === "zh" ? `${n}年` : `${n}y`;
   }
+  function readySessions(list) {
+    return list?.phase === "ready" && Array.isArray(list.ids) && list.byId != null && list.ids.every((id) => typeof id === "string" && list.byId[id] && (list.byId[id].id == null || list.byId[id].id === id));
+  }
+  function currentSession(list) {
+    if (list.current != null) return list.current;
+    const main = list.ids.filter((id) => list.byId[id]?.retainedBy?.mainView > 0);
+    return main.length === 1 ? main[0] : void 0;
+  }
+  function sessionRowDecision({ rowKey, title, selected }, { live, pinned, titles, current }) {
+    const unknown = { id: void 0, hide: false };
+    if (rowKey != null) {
+      if (typeof rowKey !== "string" || !rowKey.startsWith("session:")) return unknown;
+      const id2 = rowKey.slice("session:".length);
+      return live.has(id2) ? { id: id2, hide: pinned.has(id2) } : unknown;
+    }
+    const matches = titles.get(title);
+    if (!matches?.length || selected && !matches.includes(current)) return unknown;
+    if (!matches.every((id2) => live.has(id2))) return unknown;
+    const id = sessionIdForTitle(title, titles, selected ? current : void 0);
+    return { id, hide: id ? pinned.has(id) : matches.every((item) => pinned.has(item)) };
+  }
 
   // client.entry.mjs
   var {
@@ -121,7 +145,10 @@
     setPinned: setPinned2,
     prunePins: prunePins2,
     titlesToIds: titlesToIds2,
-    sessionIdForTitle: sessionIdForTitle2,
+    sessionRowDecision: sessionRowDecision2,
+    readySessions: readySessions2,
+    currentSession: currentSession2,
+    SESSION_ID_RE: SESSION_ID_RE2,
     formatPinTime: formatPinTime2
   } = pin_store_exports;
   window.__ModuleLoader__.load({
@@ -133,113 +160,158 @@
       var inject = ["sessions"];
       var SECTION_ATTR = "data-dsh-codex-pins";
       var SPLIT_ATTR = "data-dsh-codex-pins-split";
-      var TREE_ATTR = "data-dsh-codex-pins-tree";
       var HIDDEN_ATTR = "data-dsh-codex-pins-hidden";
       var ROW_BTN_CLASS = "dsh-codex-pins-row-btn";
       var PLUGIN_ID = "dsh-codex-pins";
       var LOCALE_NS = "dsh-codex-pins";
       var PIN_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"/></svg>';
       var COPY = {
-        zh: { heading: "置顶", recent: "最近", pin: "置顶会话", unpin: "取消置顶", empty: "没有已置顶的会话", limit: "置顶已满（最多 50 个）" },
-        en: { heading: "Pinned", recent: "Recents", pin: "Pin session", unpin: "Unpin session", empty: "No pinned sessions", limit: "Pin limit reached (50)" }
+        zh: {
+          saveFailed: "本机置顶名单暂时无法读写，本次更改未保存。",
+          openFailed: "暂时无法打开，请稍后重试。",
+          changed: "置顶名单已变化，请重新选择。",
+          unavailable: "已满 50 条，其中 {count} 条当前不可见。要替换最早的一条不可见置顶吗？",
+          replace: "替换并置顶",
+          cancel: "取消",
+          heading: "置顶",
+          recent: "最近",
+          pin: "置顶会话",
+          unpin: "取消置顶",
+          empty: "没有已置顶的会话",
+          limit: "置顶已满（最多 50 个）"
+        },
+        en: {
+          saveFailed: "Could not read or save pins on this device. No changes saved.",
+          openFailed: "Could not open this session. Try again later.",
+          changed: "Pins have changed. Please choose again.",
+          unavailable: "All 50 slots are full. {count} hidden here. Replace the oldest hidden pin?",
+          replace: "Replace and pin",
+          cancel: "Cancel",
+          heading: "Pinned",
+          recent: "Recents",
+          pin: "Pin session",
+          unpin: "Unpin session",
+          empty: "No pinned sessions",
+          limit: "Pin limit reached (50)"
+        }
       };
-      function safeStorage() {
-        return {
-          getItem: function(key) {
-            try {
-              return window.localStorage.getItem(key);
-            } catch {
-              return null;
-            }
-          },
-          setItem: function(key, value) {
-            try {
-              window.localStorage.setItem(key, value);
-            } catch {
-            }
-          }
-        };
-      }
-      function readPins(storage) {
-        try {
-          var ours = storage.getItem(STORAGE_KEY2);
-          if (ours) return decodeStoredPins2(JSON.parse(ours));
-        } catch {
+      function readPins(migrate) {
+        const storage = window.localStorage;
+        const raw = storage.getItem(STORAGE_KEY2);
+        if (raw === null) {
+          if (!migrate) return [];
+          const legacy = storage.getItem(LEGACY_STORAGE_KEY2);
+          const migrated = legacy ? decodeStoredPins2(JSON.parse(legacy)) : [];
+          if (migrated.length) writePins(migrated);
+          return migrated;
         }
-        try {
-          var legacy = storage.getItem(LEGACY_STORAGE_KEY2);
-          if (legacy) {
-            var migrated = decodeStoredPins2(JSON.parse(legacy));
-            if (migrated.length > 0) storage.setItem(STORAGE_KEY2, JSON.stringify({ v: 1, pinned: migrated }));
-            return migrated;
-          }
-        } catch {
+        const value = JSON.parse(raw);
+        if (!Array.isArray(value) && (!Array.isArray(value?.pinned) || value.v != null && value.v !== 1)) {
+          throw new Error("Unknown pin document");
         }
-        return [];
+        const ids = Array.isArray(value) ? value : value.pinned;
+        const normalized = normalizePins2(ids);
+        if (ids.length !== normalized.length) throw new Error("Incomplete pin document");
+        return normalized;
       }
-      function writePins(storage, pinned) {
-        storage.setItem(STORAGE_KEY2, JSON.stringify({ v: 1, pinned: normalizePins2(pinned) }));
+      function writePins(pinned) {
+        window.localStorage.setItem(STORAGE_KEY2, JSON.stringify({ v: 1, pinned }));
       }
-      function createStore(storage, events) {
-        var pinned = readPins(storage);
-        var listeners = /* @__PURE__ */ new Set();
-        var notify = function() {
-          listeners.forEach(function(fn) {
-            fn();
-          });
-        };
-        var onStorage = function(event) {
-          if (event.key !== null && event.key !== STORAGE_KEY2) return;
+      function createStore(ctx) {
+        let pinned = [];
+        let message = "";
+        let replacement;
+        let disposed = false;
+        const listeners = /* @__PURE__ */ new Set();
+        function publish(next, notice = "", offer) {
+          pinned = next;
+          message = notice;
+          replacement = offer;
+          for (const listener of listeners) listener();
+        }
+        function reload(migrate = false) {
           try {
-            pinned = decodeStoredPins2(JSON.parse(storage.getItem(STORAGE_KEY2) || "[]"));
+            publish(readPins(migrate));
           } catch {
-            pinned = [];
+            publish([], "saveFailed");
           }
-          notify();
-        };
-        events.addEventListener("storage", onStorage);
+        }
+        function onStorage(event) {
+          if (event.key === null || event.key === STORAGE_KEY2) reload();
+        }
+        function set(id, next, approved) {
+          const list = sessionList(ctx);
+          if (disposed) return;
+          if (!readySessions2(list) || !list.ids.includes(id) || list.byId[id].blank || typeof id !== "string" || !SESSION_ID_RE2.test(id)) {
+            if (approved) publish(pinned, "changed");
+            return;
+          }
+          let latest;
+          try {
+            latest = readPins(false);
+            if (approved) {
+              const { previous, oldest } = approved;
+              if (previous.join() !== latest.join() || list.ids.includes(oldest)) {
+                publish(latest, "changed");
+                return;
+              }
+              latest = latest.filter((item) => item !== oldest);
+            }
+            if (latest.includes(id) === next) return publish(latest);
+            const result = setPinned2(latest, id, next);
+            if (result.limited) {
+              const missing = latest.filter((item) => !list.ids.includes(item));
+              const oldest = missing.at(-1);
+              publish(latest, oldest ? "unavailable" : "limit", oldest ? { id, oldest, previous: latest, count: missing.length } : void 0);
+              return;
+            }
+            writePins(result.pinned);
+            publish(result.pinned);
+          } catch {
+            publish(approved?.previous || latest || pinned, "saveFailed");
+          }
+        }
+        reload(true);
+        window.addEventListener("storage", onStorage);
         return {
-          get: function() {
-            return pinned.slice();
+          get: () => pinned.slice(),
+          isPinned: (id) => pinned.includes(id),
+          status() {
+            if (replacement) {
+              const list = sessionList(ctx);
+              if (!readySessions2(list) || !list.ids.includes(replacement.id) || list.byId[replacement.id].blank || list.ids.includes(replacement.oldest)) {
+                replacement = void 0;
+                message = "changed";
+              }
+            }
+            return { message, replacement };
           },
-          isPinned: function(id) {
-            return pinned.indexOf(id) !== -1;
+          replace: (offer) => {
+            if (offer && offer === replacement) set(offer.id, true, offer);
           },
-          set: function(sessionId, next) {
-            var result = setPinned2(pinned, sessionId, next);
-            pinned = result.pinned;
-            writePins(storage, pinned);
-            notify();
-            return result;
-          },
-          prune: function(liveIds) {
-            var next = prunePins2(pinned, liveIds);
-            if (next.length === pinned.length && next.every(function(id, i) {
-              return id === pinned[i];
-            })) return;
-            pinned = next;
-            writePins(storage, pinned);
-            notify();
-          },
-          subscribe: function(fn) {
+          dismiss: () => publish(pinned),
+          report: (notice) => publish(pinned, notice),
+          set,
+          subscribe(fn) {
             listeners.add(fn);
-            return function() {
-              listeners.delete(fn);
-            };
+            return () => listeners.delete(fn);
           },
-          dispose: function() {
-            events.removeEventListener("storage", onStorage);
+          dispose() {
+            disposed = true;
+            window.removeEventListener("storage", onStorage);
             listeners.clear();
           }
         };
       }
       var STYLE_TEXT = [
-        "[" + SPLIT_ATTR + "]{flex:1;min-height:0;display:flex;flex-direction:column;}",
-        "[" + SPLIT_ATTR + "] [" + TREE_ATTR + "]{flex:none!important;overflow:visible!important;min-height:0!important;height:auto!important;}",
-        ".dsh-codex-pins-pane{min-height:0;display:flex;flex-direction:column;}",
-        '.dsh-codex-pins-pane[data-pane="pinned"]{flex:0 1 auto;max-height:46%;}',
-        '.dsh-codex-pins-pane[data-pane="recent"]{flex:1 1 0;}',
-        ".dsh-codex-pins-pane-body{flex:1;min-height:0;overflow:auto;}",
+        "[" + SPLIT_ATTR + "]{flex:0 1 auto;min-height:0;max-height:46%;display:flex;flex-direction:column;}",
+        "[" + HIDDEN_ATTR + '="1"],[' + SPLIT_ATTR + "] [hidden]{display:none!important;}",
+        ".dsh-codex-pins-notice{font-size:12px;line-height:1.5;padding:3px 8px;overflow:auto;}",
+        ".dsh-codex-pins-notice span{display:block;}",
+        ".dsh-codex-pins-notice button{color:inherit;background:transparent;border:1px solid currentColor;border-radius:5px;padding:2px 6px;margin:4px 6px 0 0;cursor:pointer;}",
+        ".dsh-codex-pins-open{all:unset;flex:1;display:flex;gap:8px;align-items:center;min-width:0;height:100%;cursor:pointer;}",
+        ".dsh-codex-pins-open:focus-visible,.dsh-codex-pins-toggle:focus-visible{outline:2px solid #3884ff;outline-offset:1px;border-radius:4px;}",
+        ".dsh-codex-pins-pane-body{flex:1 1 auto;min-height:0;overflow:auto;}",
         ".dsh-codex-pins-divider{flex:none;height:1px;margin:4px 8px 2px;background:var(--dsw-alias-divider,rgba(140,149,159,.18));}",
         "[" + SECTION_ATTR + "]{flex:none;user-select:none;}",
         ".dsh-codex-pins-heading{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;color:var(--dsw-alias-label-secondary,#8b949e);font-size:12px;font-weight:600;letter-spacing:.02em;flex:none;}",
@@ -284,319 +356,291 @@
       function sessionList(ctx) {
         return ctx.sessions.list.getSnapshot();
       }
-      function findSessionTree(doc) {
-        var trees = doc.querySelectorAll('[role="tree"]');
-        for (var i = 0; i < trees.length; i++) {
-          if (trees[i].closest("[" + SECTION_ATTR + "]")) continue;
-          if (trees[i].querySelector('[role="treeitem"][aria-selected]')) return trees[i];
-        }
-        for (var j = 0; j < trees.length; j++) {
-          if (!trees[j].closest("[" + SECTION_ATTR + "]")) return trees[j];
-        }
-        return null;
-      }
-      function titleFromRow(row) {
-        var titled = row.querySelector(':scope > [class*="title"]');
-        if (titled) return (titled.textContent || "").trim();
-        var nodes = row.querySelectorAll(":scope > span");
-        for (var i = 0; i < nodes.length; i++) {
-          if (/slot|time|rowActions|visuallyHidden/i.test(nodes[i].className || "")) continue;
-          var text = (nodes[i].textContent || "").trim();
-          if (text && nodes[i].children.length === 0 && text.length < 200) return text;
-        }
-        return "";
-      }
-      function sessionRows(doc) {
-        return doc.querySelectorAll('[role="treeitem"][class*="sessionRow"]');
-      }
-      function placePinButton(row, btn) {
-        var actions = row.querySelector(':scope > [class*="rowActions"]');
-        if (actions) {
-          if (btn.parentNode !== actions || actions.firstChild !== btn) actions.insertBefore(btn, actions.firstChild);
-          return;
-        }
-        if (btn.parentNode !== row) row.appendChild(btn);
-      }
-      function isOurSection(node) {
-        return node && node.closest && node.closest("[" + SECTION_ATTR + "]");
-      }
-      function setHidden(el, hide) {
-        if (hide) {
-          el.setAttribute(HIDDEN_ATTR, "1");
-          el.style.display = "none";
-          return;
-        }
-        if (el.getAttribute(HIDDEN_ATTR) === "1") {
-          el.removeAttribute(HIDDEN_ATTR);
-          el.style.display = "";
+      function sessionTree(doc) {
+        for (const tree of doc.querySelectorAll('[role="tree"]')) {
+          if (tree.matches('[class*="searchTree"]') || tree.closest("[" + SECTION_ATTR + "]")) continue;
+          const seat = tree.closest('[data-sidebar-list-area], [class*="listArea"]');
+          if (!seat || !tree.closest('[class*="treeBody"]')) continue;
+          if (tree.querySelector('[role="treeitem"][class*="sessionRow"], [data-row-key^="workspace:"]') || tree.matches('[class*="list"]')) return { tree, seat };
         }
       }
-      function headingEl(label) {
-        var heading = document.createElement("div");
-        heading.className = "dsh-codex-pins-heading";
-        var text = document.createElement("span");
-        text.textContent = label;
-        heading.appendChild(text);
-        return heading;
+      function setHidden(node, hide) {
+        if (node.hasAttribute(HIDDEN_ATTR) === hide) return;
+        if (hide) node.setAttribute(HIDDEN_ATTR, "1");
+        else node.removeAttribute(HIDDEN_ATTR);
       }
-      function ensureSplit(tree) {
-        var treeBody = tree.parentElement;
-        if (!treeBody || !treeBody.parentElement) return null;
-        var orphan = document.querySelector("[" + SPLIT_ATTR + "]");
-        if (orphan && !orphan.contains(treeBody)) {
-          var recentBody = orphan.querySelector('[data-pane="recent"] .dsh-codex-pins-pane-body');
-          var stale = orphan.querySelector("[" + TREE_ATTR + "]");
-          if (stale && stale !== treeBody) stale.remove();
-          if (recentBody) {
-            treeBody.setAttribute(TREE_ATTR, "");
-            recentBody.appendChild(treeBody);
-          } else {
-            unwrapSplit(document);
-          }
+      function identityIndex(list, pinned) {
+        if (!readySessions2(list)) return null;
+        return {
+          live: new Set(list.ids.filter((id) => SESSION_ID_RE2.test(id) && !list.byId[id].blank)),
+          titles: titlesToIds2(list),
+          current: currentSession2(list),
+          pinned: new Set(pinned)
+        };
+      }
+      function identify(row, index) {
+        if (!index) return { id: void 0, hide: false };
+        const rowKey = row.getAttribute("data-row-key");
+        const title = rowKey === null ? row.querySelector(':scope > [class*="title"]')?.textContent.trim() : "";
+        return sessionRowDecision2({ rowKey, title, selected: row.getAttribute("aria-selected") === "true" }, index);
+      }
+      async function openPinned(ctx, id, report, getWorkspace) {
+        const list = sessionList(ctx);
+        if (!readySessions2(list) || !list.ids.includes(id)) return;
+        try {
+          if (typeof ctx.sessions.open === "function") return await ctx.sessions.open(id);
+          const workspace = getWorkspace();
+          if (typeof workspace?.openSession === "function") return await workspace.openSession(id);
+        } catch {
         }
-        var existing = treeBody.closest("[" + SPLIT_ATTR + "]");
-        if (existing) {
-          var pinHeadingRoot = existing.querySelector('[data-pane="pinned"] .dsh-codex-pins-heading');
-          if (pinHeadingRoot) {
-            var icons = pinHeadingRoot.querySelectorAll("svg");
-            for (var i = 0; i < icons.length; i++) icons[i].remove();
-          }
-          return {
-            split: existing,
-            pinList: existing.querySelector(".dsh-codex-pins-list"),
-            pinEmpty: existing.querySelector(".dsh-codex-pins-empty"),
-            pinHeading: existing.querySelector('[data-pane="pinned"] .dsh-codex-pins-heading span'),
-            recentHeading: existing.querySelector('[data-pane="recent"] .dsh-codex-pins-heading span'),
-            treeBody: existing.querySelector("[" + TREE_ATTR + "]") || treeBody
-          };
-        }
-        var root = treeBody.parentElement;
-        var split = document.createElement("div");
+        report("openFailed");
+      }
+      function setAttribute(node, key, value) {
+        if (node.getAttribute(key) !== value) node.setAttribute(key, value);
+      }
+      function setText(node, text) {
+        if (node.textContent !== text) node.textContent = text;
+      }
+      function element(tag, name2, parent) {
+        const child = document.createElement(tag);
+        child.className = "dsh-codex-pins-" + name2;
+        if (tag === "button") child.type = "button";
+        parent?.appendChild(child);
+        return child;
+      }
+      function mountPanel(seat, store) {
+        const split = document.createElement("div");
         split.setAttribute(SPLIT_ATTR, "");
-        var pinPane = document.createElement("div");
-        pinPane.className = "dsh-codex-pins-pane";
-        pinPane.setAttribute("data-pane", "pinned");
-        var pinHead = headingEl("");
-        var pinBody = document.createElement("div");
-        pinBody.className = "dsh-codex-pins-pane-body";
-        var pinSection = document.createElement("div");
-        pinSection.setAttribute(SECTION_ATTR, "");
-        var pinList = document.createElement("div");
-        pinList.className = "dsh-codex-pins-list";
+        const pinHeading = element("div", "heading", split);
+        const section = element("div", "pane-body", split);
+        section.setAttribute(SECTION_ATTR, "");
+        const pinList = element("div", "list", section);
         pinList.setAttribute("role", "list");
-        var pinEmpty = document.createElement("div");
-        pinEmpty.className = "dsh-codex-pins-empty";
-        pinSection.appendChild(pinList);
-        pinSection.appendChild(pinEmpty);
-        pinBody.appendChild(pinSection);
-        pinPane.appendChild(pinHead);
-        pinPane.appendChild(pinBody);
-        var divider = document.createElement("div");
-        divider.className = "dsh-codex-pins-divider";
+        const pinEmpty = element("div", "empty", section);
+        const notice = element("div", "notice", split);
+        const message = element("span", "message", notice);
+        message.setAttribute("role", "status");
+        const confirm = element("button", "replace", notice);
+        const cancel = element("button", "cancel", notice);
+        let currentOffer;
+        confirm.onclick = () => store.replace(currentOffer);
+        cancel.onclick = () => store.dismiss();
+        const divider = element("div", "divider", split);
         divider.setAttribute("aria-hidden", "true");
-        var recentPane = document.createElement("div");
-        recentPane.className = "dsh-codex-pins-pane";
-        recentPane.setAttribute("data-pane", "recent");
-        var recentHead = headingEl("");
-        var recentBody = document.createElement("div");
-        recentBody.className = "dsh-codex-pins-pane-body";
-        treeBody.setAttribute(TREE_ATTR, "");
-        recentBody.appendChild(treeBody);
-        recentPane.appendChild(recentHead);
-        recentPane.appendChild(recentBody);
-        split.appendChild(pinPane);
-        split.appendChild(divider);
-        split.appendChild(recentPane);
-        root.appendChild(split);
+        const recentHeading = element("div", "heading", split);
+        seat.before(split);
         return {
           split,
+          seat,
           pinList,
-          pinEmpty,
-          pinHeading: pinHead.querySelector("span"),
-          recentHeading: recentHead.querySelector("span"),
-          treeBody
+          update(lang, count) {
+            const { message: key, replacement } = store.status();
+            currentOffer = replacement;
+            setText(pinHeading, t(lang, "heading"));
+            setText(recentHeading, t(lang, "recent"));
+            setText(pinEmpty, t(lang, "empty"));
+            if (pinEmpty.hidden !== (count !== 0)) pinEmpty.hidden = count !== 0;
+            if (pinList.hidden !== (count === 0)) pinList.hidden = count === 0;
+            if (notice.hidden !== !key) notice.hidden = !key;
+            setText(message, key ? t(lang, key).replace("{count}", String(replacement?.count)) : "");
+            if (confirm.hidden !== !replacement) confirm.hidden = !replacement;
+            if (cancel.hidden !== !replacement) cancel.hidden = !replacement;
+            setText(confirm, t(lang, "replace"));
+            setText(cancel, t(lang, "cancel"));
+          }
         };
       }
-      function unwrapSplit(doc) {
-        var split = doc.querySelector("[" + SPLIT_ATTR + "]");
-        if (!split) return;
-        var treeBody = split.querySelector("[" + TREE_ATTR + "]");
-        if (treeBody && split.parentNode) {
-          treeBody.removeAttribute(TREE_ATTR);
-          split.parentNode.insertBefore(treeBody, split);
-        }
-        split.remove();
-      }
-      function mountSidebar(ctx, store) {
-        var doc = document;
-        var scheduled = false;
-        var lang = detectLang(ctx);
-        var renderPinRows = function(listRoot, pinned, list) {
-          var seen = {};
-          var rows = listRoot.querySelectorAll(".dsh-codex-pins-row");
-          for (var r = 0; r < rows.length; r++) {
-            var existingId = rows[r].getAttribute("data-session-id");
-            if (pinned.indexOf(existingId) === -1) rows[r].remove();
-            else seen[existingId] = rows[r];
+      function mountSidebar(ctx, store, getWorkspace) {
+        let scheduled = false;
+        let disposed = false;
+        let layout;
+        let lastTree;
+        let lang = detectLang(ctx);
+        function renderPins(root, pins, list, current) {
+          const rows = /* @__PURE__ */ new Map();
+          for (const row of [...root.children]) {
+            if (!pins.includes(row.dataset.sessionId)) row.remove();
+            else rows.set(row.dataset.sessionId, row);
           }
-          var current = list.current;
-          for (var i = 0; i < pinned.length; i++) {
-            var id = pinned[i];
-            var row = seen[id];
+          pins.forEach((id, index) => {
+            let row = rows.get(id);
             if (!row) {
-              row = doc.createElement("button");
-              row.type = "button";
-              row.className = "dsh-codex-pins-row";
-              row.setAttribute("data-session-id", id);
+              row = element("div", "row");
               row.setAttribute("role", "listitem");
-              var pinBtn = doc.createElement("span");
-              pinBtn.className = "dsh-codex-pins-toggle";
-              pinBtn.innerHTML = PIN_SVG;
-              var titleEl = doc.createElement("span");
-              titleEl.className = "dsh-codex-pins-title";
-              var timeEl = doc.createElement("span");
-              timeEl.className = "dsh-codex-pins-time";
-              row.appendChild(pinBtn);
-              row.appendChild(titleEl);
-              row.appendChild(timeEl);
-              row.addEventListener("click", function(event) {
-                var target = event.currentTarget;
-                var sid = target.getAttribute("data-session-id");
-                if (event.target.closest && event.target.closest(".dsh-codex-pins-toggle")) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  store.set(sid, false);
-                  return;
-                }
-                if (sid && typeof ctx.sessions.open === "function") ctx.sessions.open(sid);
-              });
-              listRoot.appendChild(row);
+              row.dataset.sessionId = id;
+              const toggle2 = element("button", "toggle", row);
+              toggle2.innerHTML = PIN_SVG;
+              toggle2.onclick = () => store.set(id, false);
+              const open = element("button", "open", row);
+              element("span", "title", open);
+              const time = element("span", "time", open);
+              time.setAttribute("aria-hidden", "true");
+              open.onclick = () => {
+                if (!disposed && store.isPinned(id) && row.isConnected) openPinned(ctx, id, store.report, getWorkspace);
+              };
             }
-            var summary = list.byId[id];
-            var title = summary && (summary.displayTitle || summary.title) ? summary.displayTitle || summary.title : id;
-            var titleNode = row.querySelector(".dsh-codex-pins-title");
-            if (titleNode && titleNode.textContent !== title) titleNode.textContent = title;
-            var timeNode = row.querySelector(".dsh-codex-pins-time");
-            var timeText = summary ? formatPinTime2(summary.updatedAt, lang) : "";
-            if (timeNode && timeNode.textContent !== timeText) timeNode.textContent = timeText;
-            var toggle = row.querySelector(".dsh-codex-pins-toggle");
-            if (toggle) {
-              toggle.setAttribute("aria-label", t(lang, "unpin"));
-              toggle.title = t(lang, "unpin");
-            }
-            if (id === current) row.setAttribute("aria-current", "true");
+            const summary = list.byId[id];
+            const title = String(summary.displayTitle || summary.title || id);
+            setText(row.querySelector(".dsh-codex-pins-title"), title);
+            setText(row.querySelector(".dsh-codex-pins-time"), formatPinTime2(summary.updatedAt, lang));
+            const toggle = row.querySelector(".dsh-codex-pins-toggle");
+            setAttribute(toggle, "aria-label", t(lang, "unpin") + " · " + title);
+            setAttribute(toggle, "title", t(lang, "unpin"));
+            if (id === current) setAttribute(row, "aria-current", "true");
             else row.removeAttribute("aria-current");
-            if (listRoot.children[i] !== row) listRoot.insertBefore(row, listRoot.children[i] || null);
-          }
-        };
-        var paintOfficialRows = function(list, pinned) {
-          var byTitle = titlesToIds2(list);
-          var pinnedSet = {};
-          for (var p = 0; p < pinned.length; p++) pinnedSet[pinned[p]] = true;
-          var rows = sessionRows(doc);
-          for (var i = 0; i < rows.length; i++) {
-            var row = rows[i];
-            if (!(row instanceof HTMLElement) || isOurSection(row)) continue;
-            var title = titleFromRow(row);
-            var id = sessionIdForTitle2(title, byTitle, list.current);
-            var btn = row.querySelector("button." + ROW_BTN_CLASS);
-            if (!id) {
-              if (btn) btn.remove();
-              setHidden(row, false);
-              continue;
-            }
-            if (!btn) {
-              btn = doc.createElement("button");
-              btn.type = "button";
-              btn.className = ROW_BTN_CLASS;
-              btn.innerHTML = PIN_SVG;
-              btn.addEventListener("click", function(event) {
-                event.preventDefault();
-                event.stopPropagation();
-                var sid = event.currentTarget.getAttribute("data-session-id");
-                if (!sid) return;
-                var result = store.set(sid, !store.isPinned(sid));
-                if (result.limited) event.currentTarget.title = t(detectLang(ctx), "limit");
-              });
-            }
-            placePinButton(row, btn);
-            btn.setAttribute("data-session-id", id);
-            var isPinned = !!pinnedSet[id];
-            btn.classList.toggle("is-pinned", isPinned);
-            btn.setAttribute("aria-pressed", String(isPinned));
-            var label = t(lang, isPinned ? "unpin" : "pin");
-            btn.title = label;
-            btn.setAttribute("aria-label", label);
-            setHidden(row, isPinned);
-          }
-          var groups = doc.querySelectorAll("[" + TREE_ATTR + '] [class*="groupSection"], [' + TREE_ATTR + '] [class*="GroupSection"]');
-          for (var g = 0; g < groups.length; g++) {
-            var group = groups[g];
-            var sessions = group.querySelectorAll('[role="treeitem"][class*="sessionRow"]');
-            if (sessions.length === 0) {
-              setHidden(group, false);
-              continue;
-            }
-            var visible = 0;
-            for (var s = 0; s < sessions.length; s++) {
-              if (sessions[s].getAttribute(HIDDEN_ATTR) !== "1") visible += 1;
-            }
-            setHidden(group, visible === 0);
-          }
-        };
-        var render = function() {
-          scheduled = false;
-          lang = detectLang(ctx);
-          var list = sessionList(ctx);
-          if (list.phase === "ready") store.prune(list.ids);
-          var pinned = store.get();
-          var tree = findSessionTree(doc);
-          if (!tree) return;
-          var layout = ensureSplit(tree);
-          if (!layout || !layout.pinList) return;
-          if (layout.pinHeading) layout.pinHeading.textContent = t(lang, "heading");
-          if (layout.recentHeading) layout.recentHeading.textContent = t(lang, "recent");
-          if (layout.pinEmpty) {
-            layout.pinEmpty.textContent = t(lang, "empty");
-            layout.pinEmpty.hidden = pinned.length > 0;
-          }
-          layout.pinList.hidden = pinned.length === 0;
-          renderPinRows(layout.pinList, pinned, list);
-          paintOfficialRows(list, pinned);
-        };
-        var schedule = function() {
-          if (scheduled) return;
-          scheduled = true;
-          var run = function() {
-            render();
+            if (root.children[index] !== row) root.insertBefore(row, root.children[index] || null);
+          });
+        }
+        function createPin(row) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = ROW_BTN_CLASS;
+          btn.innerHTML = PIN_SVG;
+          btn.onclick = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (disposed || !btn.isConnected || !lastTree?.contains(row)) return;
+            const fresh = identify(row, identityIndex(sessionList(ctx), store.get()));
+            if (fresh.id !== btn.dataset.sessionId) return schedule();
+            store.set(fresh.id, !store.isPinned(fresh.id));
           };
-          if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
-          else setTimeout(run, 0);
-        };
-        var observer = new MutationObserver(schedule);
-        observer.observe(doc.body, { childList: true, subtree: true, characterData: true });
-        var unsubStore = store.subscribe(schedule);
-        var unsubSessions = ctx.sessions.list.subscribe(schedule);
+          return btn;
+        }
+        function paintOfficialRows(tree, index) {
+          const selector = '[role="treeitem"][class*="sessionRow"]';
+          for (const row of tree.querySelectorAll(selector)) {
+            const { id, hide } = identify(row, index);
+            const existing = row.querySelector("button." + ROW_BTN_CLASS);
+            setHidden(row, hide);
+            if (!id) {
+              existing?.remove();
+              continue;
+            }
+            const btn = existing || createPin(row);
+            const actions = row.querySelector(':scope > [class*="rowActions"]');
+            if (actions) {
+              if (actions.firstChild !== btn) actions.prepend(btn);
+            } else if (btn.parentNode !== row) row.appendChild(btn);
+            if (btn.dataset.sessionId !== id) btn.dataset.sessionId = id;
+            setAttribute(btn, "aria-pressed", String(hide));
+            btn.classList.toggle("is-pinned", hide);
+            const label = t(lang, hide ? "unpin" : "pin");
+            setAttribute(btn, "title", label);
+            setAttribute(btn, "aria-label", label);
+          }
+          for (const group of tree.querySelectorAll('[class*="groupSection"],[class*="GroupSection"]')) {
+            const rows = [...group.querySelectorAll(selector)];
+            const more = group.querySelector('[class*="sessionOverflow"],[data-row-key^="overflow:"],[aria-expanded]');
+            setHidden(group, !more && rows.length > 0 && rows.every((row) => row.hasAttribute(HIDDEN_ATTR)));
+          }
+        }
+        function restoreNative(node) {
+          setHidden(node, false);
+          for (const row of node.querySelectorAll("[" + HIDDEN_ATTR + "]")) setHidden(row, false);
+          for (const btn of node.querySelectorAll("button." + ROW_BTN_CLASS)) btn.remove();
+        }
+        function cleanDetachedRows(records) {
+          for (const record of records) {
+            for (const node of record.removedNodes) {
+              if (node.nodeType === 1 && !lastTree?.contains(node)) restoreNative(node);
+            }
+          }
+        }
+        function detach() {
+          cleanDetachedRows(rowsObserver.takeRecords());
+          rowsObserver.disconnect();
+          if (lastTree) restoreNative(lastTree);
+          layout?.split.remove();
+          layout = void 0;
+          lastTree = void 0;
+        }
+        function render() {
+          scheduled = false;
+          if (disposed) return;
+          const found = sessionTree(document);
+          if (!found) {
+            detach();
+            observeSeat();
+            return;
+          }
+          const { tree, seat } = found;
+          if (tree !== lastTree || !layout?.split.isConnected || layout.split.nextElementSibling !== seat) {
+            detach();
+            layout = mountPanel(seat, store);
+            lastTree = tree;
+            rowsObserver.observe(tree, {
+              childList: true,
+              subtree: true,
+              characterData: true,
+              attributes: true,
+              attributeFilter: ["aria-selected", "data-row-key", "aria-expanded", "role"]
+            });
+            observeSeat();
+          }
+          lang = detectLang(ctx);
+          const list = sessionList(ctx);
+          const pins = store.get();
+          const index = identityIndex(list, pins);
+          const visible = index ? prunePins2(pins, index.live) : [];
+          layout.update(lang, visible.length);
+          renderPins(layout.pinList, visible, list, index?.current);
+          paintOfficialRows(tree, index);
+        }
+        function schedule() {
+          if (disposed || scheduled) return;
+          scheduled = true;
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(render);
+          else setTimeout(render, 0);
+        }
+        const rowsObserver = new MutationObserver((records) => {
+          cleanDetachedRows(records);
+          schedule();
+        });
+        const observer = new MutationObserver((records) => {
+          if (lastTree) {
+            if (!lastTree.isConnected || !layout.seat.contains(lastTree) || layout.split.nextElementSibling !== layout.seat) schedule();
+            else observeSeat();
+            return;
+          }
+          for (const change of records) {
+            for (const node of change.addedNodes) {
+              if (node.nodeType === 1 && (node.matches('[role="tree"]') || node.querySelector('[role="tree"]'))) {
+                schedule();
+                return;
+              }
+            }
+          }
+        });
+        function observeSeat() {
+          observer.disconnect();
+          if (!lastTree) {
+            observer.observe(document.body, { childList: true, subtree: true });
+            return;
+          }
+          for (let node = lastTree.parentElement; node; node = node.parentElement) {
+            observer.observe(node, { childList: true });
+          }
+        }
+        observeSeat();
+        const unsubStore = store.subscribe(schedule);
+        const unsubSessions = ctx.sessions.list.subscribe(schedule);
         schedule();
-        return function() {
+        return () => {
+          disposed = true;
           unsubSessions();
           unsubStore();
           observer.disconnect();
-          var hidden = doc.querySelectorAll("[" + HIDDEN_ATTR + "]");
-          for (var h = 0; h < hidden.length; h++) setHidden(hidden[h], false);
-          unwrapSplit(doc);
-          var buttons = doc.querySelectorAll("button." + ROW_BTN_CLASS);
-          for (var i = 0; i < buttons.length; i++) buttons[i].remove();
+          detach();
         };
       }
       function HeaderPin(props) {
         var React = require2("react");
         var pin = props.pin;
         var id = props.sessionId;
-        if (!id) return null;
         var isPinned = React.useSyncExternalStore(pin.subscribe, function() {
           return pin.isPinned(id);
         });
+        if (!id || typeof id !== "string" || !SESSION_ID_RE2.test(id)) return null;
         var lang = props.lang ? props.lang() : "en";
         var label = t(lang, isPinned ? "unpin" : "pin");
         return React.createElement("button", {
@@ -614,15 +658,27 @@
       }
       function apply(ctx) {
         var styleTag = injectStyles();
-        var store = createStore(safeStorage(), window);
+        var store = createStore(ctx);
         ctx.effect(function() {
           return function() {
             store.dispose();
             if (styleTag && styleTag.parentNode) styleTag.remove();
           };
         }, "dsh-codex-pins: store");
+        let navigation;
+        if (typeof ctx.sessions.open !== "function") {
+          ctx.inject(["uiWorkspace"], (scope) => {
+            scope.effect(() => {
+              const workspace = scope.uiWorkspace || scope.get?.("uiWorkspace");
+              navigation = workspace;
+              return () => {
+                if (navigation === workspace) navigation = void 0;
+              };
+            }, "dsh-codex-pins: workspace navigation");
+          });
+        }
         ctx.effect(function() {
-          return mountSidebar(ctx, store);
+          return mountSidebar(ctx, store, () => navigation || ctx.get?.("uiWorkspace"));
         }, "dsh-codex-pins: sidebar");
         ctx.inject(["slots"], function(scoped) {
           scoped.effect(function() {

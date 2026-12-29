@@ -132,3 +132,37 @@ export function formatPinTime(updatedAt, lang, now) {
   const n = Math.floor(diff / (365 * DAY))
   return lang === 'zh' ? `${n}年` : `${n}y`
 }
+
+/** A partial snapshot must not decide visibility or take actions. */
+export function readySessions(list) {
+  return list?.phase === 'ready' && Array.isArray(list.ids) && list.byId != null &&
+    list.ids.every(id => typeof id === 'string' && list.byId[id] &&
+      (list.byId[id].id == null || list.byId[id].id === id))
+}
+
+/** Newer clients express selection through the main-view retention count. */
+export function currentSession(list) {
+  if (list.current != null) return list.current
+  const main = list.ids.filter(id => list.byId[id]?.retainedBy?.mainView > 0)
+  return main.length === 1 ? main[0] : undefined
+}
+
+/**
+ * Resolve the target and the decision to hide separately. An explicit but
+ * stale key must not fall through to a similarly titled live session.
+ * A classic row may be hidden even without an actionable ID, but only if
+ * every possible match is already represented in Pinned.
+ */
+export function sessionRowDecision({ rowKey, title, selected }, { live, pinned, titles, current }) {
+  const unknown = { id: undefined, hide: false }
+  if (rowKey != null) {
+    if (typeof rowKey !== 'string' || !rowKey.startsWith('session:')) return unknown
+    const id = rowKey.slice('session:'.length)
+    return live.has(id) ? { id, hide: pinned.has(id) } : unknown
+  }
+  const matches = titles.get(title)
+  if (!matches?.length || (selected && !matches.includes(current))) return unknown
+  if (!matches.every(id => live.has(id))) return unknown
+  const id = sessionIdForTitle(title, titles, selected ? current : undefined)
+  return { id, hide: id ? pinned.has(id) : matches.every(item => pinned.has(item)) }
+}

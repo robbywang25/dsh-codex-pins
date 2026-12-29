@@ -20,8 +20,8 @@ Codex-style **pinned sessions** for [DeepSeek Harness](https://github.com/deepse
 ## Install
 
 ```sh
-dsh plugin --profile web add github:robbyisrobby/dsh-codex-pins
-dsh plugin --profile desktop add github:robbyisrobby/dsh-codex-pins
+dsh plugin --profile web add github:robbywang25/dsh-codex-pins
+dsh plugin --profile desktop add github:robbywang25/dsh-codex-pins
 ```
 
 Restart DeepSeek Harness (or DSH Desktop), then:
@@ -39,7 +39,9 @@ Community pin plugins either reorder rows inside a workspace or hide the list be
 - Newest pin is listed first.
 - Pins persist in `localStorage` (`dsh-codex-pins.v1`), per browser origin.
 - If you previously used `dsh-session-pin`, existing local pins are imported once.
-- At most 50 pins. Stale ids are dropped when the session catalog is ready.
+- Current Harness builds expose stable row keys, so duplicate titles stay independent. On older builds an ambiguous row may stay visible in Recents. Open it and use the header pin. When every candidate is pinned the duplicate rows are hidden.
+- Up to 50 pins. Only sessions in the current catalog appear. Refreshes leave missing pins alone. At capacity, you can explicitly replace the oldest unavailable pin or cancel.
+- Each click re-reads local storage and applies the one requested change. Simultaneous writes can still race. A failed save leaves the original row available and displays a notice.
 - UI-only: no model traffic, no host HTTP routes, no session-log reads, no install scripts.
 
 ## Uninstall
@@ -51,7 +53,7 @@ dsh plugin --profile web remove dsh-codex-pins
 
 ## Plugin markets
 
-dsh-market and other storefronts that follow [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) pick this repository up after it is listed there. The install spec is `github:robbyisrobby/dsh-codex-pins`.
+Direct installation uses `github:robbywang25/dsh-codex-pins`. Marketplace listings may use the original repository alias.
 
 ## Development
 
@@ -63,7 +65,7 @@ npm run build
 npm run check
 ```
 
-Commit the source and generated `client.js` together. CI and packaging reject a stale bundle. Tests also load the actual browser artifact with an isolated ModuleLoader and compare its pure helpers against the source using synthetic sessions. They do not access localStorage or a running DSH profile. The shipped package includes the generated browser file; users do not need to build it.
+Commit the source and generated `client.js` together. CI and packaging reject a stale bundle. Tests also load the actual browser artifact with an isolated ModuleLoader and compare its pure helpers against the source using synthetic sessions. DOM tests use an isolated in-memory storage instance and synthetic host snapshots. No running DSH profile is accessed. The shipped package includes the generated browser file; users do not need to build it.
 
 ## License
 

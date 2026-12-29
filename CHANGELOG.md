@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- Resolve modern session rows by ID and handle ambiguous titles conservatively on classic clients.
+- Support workspace navigation alongside the original session opener.
+- Preserve the host scroller, stop idle re-rendering and clean up queued work on unload.
+- Re-read local pins before changing one item. Offer a choice when missing pins occupy the last available slots.
+- Check the generated browser file against its shared source and exercise both sidebar generations with synthetic data.
+
 ## 1.1.3
 
 - Put the session-row pin to the left of the ··· menu, including running sessions.
